@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from hmac import compare_digest
 from typing import Annotated, Literal
+from pydantic import BaseModel
 import os
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
@@ -148,6 +149,7 @@ def consultar_historial(
             "calificacion": 1,
             "fecha_creacion": 1,
             "respuesta_conductor": 1,
+            "auditoria_eliminacion": 1
         },
     ).sort(orden)
     historial = []
@@ -155,3 +157,100 @@ def consultar_historial(
         resena["tiene_respuesta"] = bool(resena.get("respuesta_conductor"))
         historial.append(resena)
     return historial
+
+class AccionResena(BaseModel):
+    accion: Literal["retirar", "responder", "moderar"]
+    id_usuario: int
+    texto: str | None = None
+
+
+@app.post(
+    "/resenas/{id_viaje}/{id_pasajero}/accion",
+    dependencies=[Depends(verificar_apex)]
+)
+def modificar_estado_o_respuesta(
+    id_viaje: int,
+    id_pasajero: int,
+    datos: AccionResena
+):
+    coleccion = db["resenas_conductores"]
+    ahora = datetime.now(timezone.utc)
+    texto = (datos.texto or "").strip()
+
+    filtro = {
+        "id_viaje": id_viaje,
+        "pasajero.id_pasajero": id_pasajero,
+        "estado": {"$in": ["publicada", "destacada"]}
+    }
+
+    if datos.accion == "retirar":
+        if datos.id_usuario != id_pasajero:
+            raise HTTPException(403, "Solo el pasajero autor puede retirar la reseña")
+
+        eliminado_por = "pasajero"
+        motivo = "Retirada por su autor"
+
+    else:
+        filtro["conductor.id_conductor"] = datos.id_usuario
+
+        if datos.accion == "responder":
+            if not texto:
+                raise HTTPException(422, "Escribe una respuesta")
+
+            resultado = coleccion.update_one(
+                filtro,
+                [
+                    {
+                        "$set": {
+                            "respuesta_conductor": {
+                                "texto": {"$literal": texto},
+                                "fecha_respuesta": ahora,
+                                "editada": {
+                                    "$ne": [
+                                        {"$ifNull": ["$respuesta_conductor", None]},
+                                        None
+                                    ]
+                                }
+                            },
+                            "fecha_actualizacion": ahora
+                        }
+                    }
+                ]
+            )
+
+            if resultado.matched_count == 0:
+                raise HTTPException(
+                    409,
+                    "La reseña no está disponible para este conductor"
+                )
+
+            return {"mensaje": "Respuesta guardada correctamente"}
+
+        if not texto:
+            raise HTTPException(422, "Escribe el motivo de eliminación")
+
+        eliminado_por = "conductor"
+        motivo = texto
+
+    resultado = coleccion.update_one(
+        filtro,
+        {
+            "$set": {
+                "estado": "eliminada",
+                "fecha_actualizacion": ahora,
+                "auditoria_eliminacion": {
+                    "eliminado_por": eliminado_por,
+                    "motivo": motivo,
+                    "fecha_eliminacion": ahora
+                }
+            }
+        }
+    )
+
+    if resultado.matched_count == 0:
+        raise HTTPException(
+            409,
+            "La reseña ya fue eliminada, no existe o no pertenece a esta cuenta"
+        )
+
+    return {"mensaje": "Reseña retirada correctamente"}
