@@ -1,11 +1,11 @@
 from datetime import datetime, timezone
 from hmac import compare_digest
-from typing import Annotated, Literal
-from pydantic import BaseModel
 import os
+from typing import Annotated, Literal
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from pymongo import MongoClient, ReturnDocument
 
 
@@ -17,7 +17,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = MongoClient(os.environ["MONGO_URI"])
+mongo_uri = os.environ.get("MONGO_URI")
+if not mongo_uri:
+    raise RuntimeError("La variable de entorno MONGO_URI no está configurada.")
+
+client = MongoClient(mongo_uri)
 db = client["ISIS2304B02202620"]
 
 
@@ -38,23 +42,46 @@ def get_resenas_conductor(id_conductor: int):
 
 @app.post("/conductores/{id_conductor}/resenas")
 def post_resena_conductor(id_conductor: int, datos: dict):
-    ahora = datetime.now()
-    datos["id_viaje"] = int(datos["id_viaje"])
-    datos["calificacion"] = int(datos["calificacion"])
-    datos["utilidad_votos"] = int(datos.get("utilidad_votos", 0))
-    datos["estado"] = datos.get("estado", "publicada")
-    datos["fecha_creacion"] = ahora
-    datos["fecha_actualizacion"] = ahora
+    try:
+        id_viaje = int(datos["id_viaje"])
+        calificacion = int(datos["calificacion"])
+        utilidad_votos = int(datos.get("utilidad_votos", 0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Datos inválidos o faltantes: {exc}"
+        )
 
-    if "conductor" in datos:
-        datos["conductor"]["id_conductor"] = id_conductor
-    if "pasajero" in datos and "id_pasajero" in datos["pasajero"]:
-        datos["pasajero"]["id_pasajero"] = int(datos["pasajero"]["id_pasajero"])
+    ahora = datetime.now(timezone.utc)
 
-    datos.setdefault("respuesta_conductor", None)
-    datos.setdefault("auditoria_eliminacion", None)
+    conductor_data = (
+        datos.get("conductor") if isinstance(datos.get("conductor"), dict) else {}
+    )
+    conductor_data["id_conductor"] = id_conductor
 
-    db["resenas_conductores"].insert_one(datos)
+    pasajero_data = (
+        datos.get("pasajero") if isinstance(datos.get("pasajero"), dict) else {}
+    )
+    if "id_pasajero" in datos and "id_pasajero" not in pasajero_data:
+        pasajero_data["id_pasajero"] = int(datos["id_pasajero"])
+    elif "id_pasajero" in pasajero_data and pasajero_data["id_pasajero"] is not None:
+        pasajero_data["id_pasajero"] = int(pasajero_data["id_pasajero"])
+
+    documento = {
+        **datos,
+        "id_viaje": id_viaje,
+        "calificacion": calificacion,
+        "utilidad_votos": utilidad_votos,
+        "estado": datos.get("estado", "publicada"),
+        "conductor": conductor_data,
+        "pasajero": pasajero_data,
+        "fecha_creacion": ahora,
+        "fecha_actualizacion": ahora,
+        "respuesta_conductor": datos.get("respuesta_conductor", None),
+        "auditoria_eliminacion": datos.get("auditoria_eliminacion", None),
+    }
+    documento.pop("id_pasajero", None)
+
+    db["resenas_conductores"].insert_one(documento)
     return {"mensaje": "Reseña del conductor guardada"}
 
 
@@ -70,26 +97,42 @@ def get_calificaciones_pasajero(id_pasajero: int):
 
 @app.post("/pasajeros/{id_pasajero}/calificaciones")
 def post_calificacion_pasajero(id_pasajero: int, datos: dict):
-    datos["id_viaje"] = int(datos["id_viaje"])
-    datos["id_conductor"] = int(datos["id_conductor"])
-    datos["id_pasajero"] = id_pasajero
-    datos["calificacion"] = int(datos["calificacion"])
-    datos["fecha_creacion"] = datetime.now()
-    datos.setdefault("comentario", None)
+    try:
+        id_viaje = int(datos["id_viaje"])
+        id_conductor = int(datos["id_conductor"])
+        calificacion = int(datos["calificacion"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Datos inválidos o faltantes: {exc}"
+        )
 
-    db["calificaciones_pasajeros"].insert_one(datos)
+    documento = {
+        **datos,
+        "id_viaje": id_viaje,
+        "id_conductor": id_conductor,
+        "id_pasajero": id_pasajero,
+        "calificacion": calificacion,
+        "fecha_creacion": datetime.now(timezone.utc),
+        "comentario": datos.get("comentario", None),
+    }
+
+    db["calificaciones_pasajeros"].insert_one(documento)
     return {"mensaje": "Calificación del pasajero guardada"}
 
 
 def verificar_apex(x_api_key: Annotated[str | None, Header()] = None):
     clave = os.environ.get("APEX_API_KEY")
     if not clave:
-        raise HTTPException(status_code=503, detail="Integración con APEX sin configurar")
+        raise HTTPException(
+            status_code=503, detail="Integración con APEX sin configurar"
+        )
     if x_api_key is None or not compare_digest(x_api_key.encode(), clave.encode()):
         raise HTTPException(status_code=401, detail="Credencial de APEX inválida")
 
 
-@app.patch("/resenas/{id_viaje}/{id_pasajero}", dependencies=[Depends(verificar_apex)])
+@app.patch(
+    "/resenas/{id_viaje}/{id_pasajero}", dependencies=[Depends(verificar_apex)]
+)
 def editar_resena(
     id_viaje: int,
     id_pasajero: int,
@@ -105,7 +148,9 @@ def editar_resena(
     if calificacion is not None:
         cambios["calificacion"] = calificacion
     if not cambios:
-        raise HTTPException(status_code=422, detail="Envía comentario o calificación")
+        raise HTTPException(
+            status_code=422, detail="Envía comentario o calificación"
+        )
 
     cambios["fecha_actualizacion"] = datetime.now(timezone.utc)
     coleccion = db["resenas_conductores"]
@@ -123,7 +168,9 @@ def editar_resena(
     raise HTTPException(status_code=404, detail="Reseña no encontrada")
 
 
-@app.get("/historial/{rol}/{id_usuario}", dependencies=[Depends(verificar_apex)])
+@app.get(
+    "/historial/{rol}/{id_usuario}", dependencies=[Depends(verificar_apex)]
+)
 def consultar_historial(
     rol: Literal["pasajero", "conductor"],
     id_usuario: int,
@@ -137,26 +184,31 @@ def consultar_historial(
     if ordenar_por == "calificacion":
         orden.insert(0, ("calificacion", -1))
 
-    resenas = db["resenas_conductores"].find(
-        {campo_usuario: id_usuario},
-        {
-            "_id": 0,
-            "id_viaje": 1,
-            "pasajero.id_pasajero": 1,
-            "conductor.id_conductor": 1,
-            "comentario": 1,
-            "estado": 1,
-            "calificacion": 1,
-            "fecha_creacion": 1,
-            "respuesta_conductor": 1,
-            "auditoria_eliminacion": 1
-        },
-    ).sort(orden)
+    resenas = (
+        db["resenas_conductores"]
+        .find(
+            {campo_usuario: id_usuario},
+            {
+                "_id": 0,
+                "id_viaje": 1,
+                "pasajero.id_pasajero": 1,
+                "conductor.id_conductor": 1,
+                "comentario": 1,
+                "estado": 1,
+                "calificacion": 1,
+                "fecha_creacion": 1,
+                "respuesta_conductor": 1,
+                "auditoria_eliminacion": 1,
+            },
+        )
+        .sort(orden)
+    )
     historial = []
     for resena in resenas:
         resena["tiene_respuesta"] = bool(resena.get("respuesta_conductor"))
         historial.append(resena)
     return historial
+
 
 class AccionResena(BaseModel):
     accion: Literal["retirar", "responder", "moderar"]
@@ -166,12 +218,12 @@ class AccionResena(BaseModel):
 
 @app.post(
     "/resenas/{id_viaje}/{id_pasajero}/accion",
-    dependencies=[Depends(verificar_apex)]
+    dependencies=[Depends(verificar_apex)],
 )
 def modificar_estado_o_respuesta(
     id_viaje: int,
     id_pasajero: int,
-    datos: AccionResena
+    datos: AccionResena,
 ):
     coleccion = db["resenas_conductores"]
     ahora = datetime.now(timezone.utc)
@@ -180,12 +232,14 @@ def modificar_estado_o_respuesta(
     filtro = {
         "id_viaje": id_viaje,
         "pasajero.id_pasajero": id_pasajero,
-        "estado": {"$in": ["publicada", "destacada"]}
+        "estado": {"$in": ["publicada", "destacada"]},
     }
 
     if datos.accion == "retirar":
         if datos.id_usuario != id_pasajero:
-            raise HTTPException(403, "Solo el pasajero autor puede retirar la reseña")
+            raise HTTPException(
+                403, "Solo el pasajero autor puede retirar la reseña"
+            )
 
         eliminado_por = "pasajero"
         motivo = "Retirada por su autor"
@@ -208,20 +262,20 @@ def modificar_estado_o_respuesta(
                                 "editada": {
                                     "$ne": [
                                         {"$ifNull": ["$respuesta_conductor", None]},
-                                        None
+                                        None,
                                     ]
-                                }
+                                },
                             },
-                            "fecha_actualizacion": ahora
+                            "fecha_actualizacion": ahora,
                         }
                     }
-                ]
+                ],
             )
 
             if resultado.matched_count == 0:
                 raise HTTPException(
                     409,
-                    "La reseña no está disponible para este conductor"
+                    "La reseña no está disponible para este conductor",
                 )
 
             return {"mensaje": "Respuesta guardada correctamente"}
@@ -241,16 +295,16 @@ def modificar_estado_o_respuesta(
                 "auditoria_eliminacion": {
                     "eliminado_por": eliminado_por,
                     "motivo": motivo,
-                    "fecha_eliminacion": ahora
-                }
+                    "fecha_eliminacion": ahora,
+                },
             }
-        }
+        },
     )
 
     if resultado.matched_count == 0:
         raise HTTPException(
             409,
-            "La reseña ya fue eliminada, no existe o no pertenece a esta cuenta"
+            "La reseña ya fue eliminada, no existe o no pertenece a esta cuenta",
         )
 
     return {"mensaje": "Reseña retirada correctamente"}
